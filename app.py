@@ -11,6 +11,7 @@ Provides two main tabs:
 
 from __future__ import annotations
 
+from datetime import datetime
 import hmac
 import html
 from typing import Any
@@ -49,6 +50,10 @@ def configure_page() -> None:
         st.session_state["flash_notice"] = None
     if "admin_unlocked" not in st.session_state:
         st.session_state["admin_unlocked"] = False
+    if "pending_toasts" not in st.session_state:
+        st.session_state["pending_toasts"] = []
+    if "trigger_balloons" not in st.session_state:
+        st.session_state["trigger_balloons"] = False
 
 
 def inject_custom_css() -> None:
@@ -219,14 +224,53 @@ def inject_custom_css() -> None:
             background: rgba(245, 158, 11, 0.12);
             border: 1px solid rgba(245, 158, 11, 0.45);
         }
+
+        /* Touch-friendly & mobile-responsive polish */
+        .stButton > button, .stFormSubmitButton > button {
+            min-height: 2.6rem;
+            border-radius: 10px;
+            font-weight: 600;
+        }
+        @media (max-width: 768px) {
+            .kv-title {
+                font-size: 1.65rem;
+            }
+            .kv-card {
+                padding: 0.95rem 1rem 0.85rem 1rem;
+                border-radius: 12px;
+            }
+            .kv-habit-name {
+                font-size: 1.05rem;
+            }
+            .kv-stats-row {
+                gap: 0.45rem;
+            }
+            .kv-stat-chip {
+                font-size: 0.78rem;
+                padding: 0.24rem 0.52rem;
+            }
+        }
         </style>
         """,
         unsafe_allow_html=True,
     )
 
 
-def show_flash_notice() -> None:
-    """Display and clear any pending feedback banner stored across a rerun."""
+def queue_toast(message: str, icon: str = "⚡") -> None:
+    """Queue a toast notification so it renders reliably after st.rerun()."""
+    st.session_state["pending_toasts"].append((message, icon))
+
+
+def flush_ui_feedback() -> None:
+    """Display queued toasts, milestone balloons, and flash notices once per rerun."""
+    for message, icon in st.session_state.get("pending_toasts", []):
+        st.toast(message, icon=icon)
+    st.session_state["pending_toasts"] = []
+
+    if st.session_state.get("trigger_balloons", False):
+        st.balloons()
+        st.session_state["trigger_balloons"] = False
+
     notice = st.session_state.get("flash_notice")
     if not notice:
         return
@@ -258,6 +302,23 @@ def render_sidebar(habits: list[dict[str, Any]]) -> int:
             step=5,
             help="Below 40% highlights low-energy goals; 40% or above highlights full goals.",
         )
+
+        # Notify the user via toast whenever Mental Battery crosses the 40% mode threshold.
+        current_mode = "low" if battery < 40 else "full"
+        if "prev_battery_mode" not in st.session_state:
+            st.session_state["prev_battery_mode"] = current_mode
+        elif st.session_state["prev_battery_mode"] != current_mode:
+            st.session_state["prev_battery_mode"] = current_mode
+            if current_mode == "low":
+                st.toast(
+                    f"Low-Energy Mode ({battery}%) — showing gentle goals.",
+                    icon="🪫",
+                )
+            else:
+                st.toast(
+                    f"Full-Capacity Mode ({battery}%) — full goals active!",
+                    icon="🔋",
+                )
 
         if battery < 40:
             st.markdown(
@@ -389,16 +450,28 @@ def handle_skip_today(habit: dict[str, Any]) -> None:
                     category=str(updated.get("category") or "General"),
                 )
             database.save_ai_micro_habit(habit_id, micro_habit)
+            queue_toast(
+                f"Streak-Rescue activated for '{updated['habit_name']}' (3 skips)!",
+                icon="🛟",
+            )
             st.session_state["flash_notice"] = (
                 "warning",
                 f"Streak-Rescue activated for '{updated['habit_name']}' (3 skips)!",
             )
         except Exception as exc:
+            queue_toast(
+                f"Skipped '{updated['habit_name']}' (3 skips — AI rescue failed).",
+                icon="⚠️",
+            )
             st.session_state["flash_notice"] = (
                 "error",
                 f"Skip recorded (3 skips), but Gemini Streak-Rescue failed: {exc}",
             )
     else:
+        queue_toast(
+            f"Skipped '{updated['habit_name']}' today (Skip count: {new_skips}).",
+            icon="⏭️",
+        )
         st.session_state["flash_notice"] = (
             "info",
             f"Skipped '{updated['habit_name']}' today (Skip count: {new_skips}).",
@@ -470,9 +543,20 @@ def render_habit_card(habit: dict[str, Any], battery: int) -> None:
         if st.button("✅ Check-In Done", key=f"done_{habit_id}", use_container_width=True):
             updated = database.check_in_habit(habit_id)
             if updated:
+                new_streak = int(updated.get("streak_count") or 0)
+                queue_toast(
+                    f"Checked in '{updated['habit_name']}'! Streak: {new_streak}",
+                    icon="✅",
+                )
+                if new_streak > 0 and new_streak % 7 == 0:
+                    st.session_state["trigger_balloons"] = True
+                    queue_toast(
+                        f"Milestone! '{updated['habit_name']}' hit a {new_streak}-day streak!",
+                        icon="🎈",
+                    )
                 st.session_state["flash_notice"] = (
                     "success",
-                    f"Checked in '{updated['habit_name']}'! Streak is now {updated['streak_count']}.",
+                    f"Checked in '{updated['habit_name']}'! Streak is now {new_streak}.",
                 )
             st.rerun()
     with b2:
@@ -489,9 +573,43 @@ def render_habit_card(habit: dict[str, Any], battery: int) -> None:
             st.rerun()
 
 
-def render_ai_coach_chat() -> None:
+def run_coach_query(question: str) -> None:
     """
-    Render the AI Habit Coach chat box inside Tab 1.
+    Append the user question, read live SQLite habits as JSON, query ai_coach,
+    and update the AI Habit Coach chat history.
+    """
+    clean_question = question.strip()
+    if not clean_question:
+        return
+
+    prior_history = list(st.session_state["coach_messages"])
+    st.session_state["coach_messages"].append(
+        {"role": "user", "content": clean_question}
+    )
+
+    # Read the latest SQLite snapshot as JSON immediately before calling Gemini.
+    habits_json = database.get_habits_as_json()
+    try:
+        with st.spinner(
+            f"Analyzing live habit database with {ai_coach.GEMINI_MODEL}..."
+        ):
+            reply = ai_coach.ask_habit_coach(
+                user_question=clean_question,
+                habits_json=habits_json,
+                chat_history=prior_history,
+            )
+    except Exception as exc:
+        reply = f"⚠️ Unable to reach Gemini AI Coach: `{exc}`"
+
+    st.session_state["coach_messages"].append(
+        {"role": "assistant", "content": reply}
+    )
+    st.rerun()
+
+
+def render_ai_coach_chat(battery: int) -> None:
+    """
+    Render the AI Habit Coach chat box inside Tab 1 with quick-prompt buttons.
 
     Before every Gemini call, reads all rows fresh from 'kairovex_habits.db'
     as JSON and passes them as context for drift and streak analysis.
@@ -507,6 +625,41 @@ def render_ai_coach_chat() -> None:
         for msg in st.session_state["coach_messages"]:
             with st.chat_message(msg["role"]):
                 st.markdown(msg["content"])
+
+    # Quick-prompt buttons immediately above the chat input for one-tap coaching.
+    qp1, qp2, qp3 = st.columns(3)
+    with qp1:
+        if st.button(
+            "🔍 Analyze my weakest habit",
+            key="qp_weakest_habit",
+            use_container_width=True,
+        ):
+            run_coach_query(
+                "Analyze my weakest habit based on streak_count, skip_count, and "
+                "last_completed, and give me concrete steps to turn it around."
+            )
+    with qp2:
+        if st.button(
+            "🛟 Create a 2-minute rescue plan",
+            key="qp_rescue_plan",
+            use_container_width=True,
+        ):
+            run_coach_query(
+                "Create a practical 2-minute rescue plan for any habit that is "
+                "drifting or has skips so I can rebuild momentum today."
+            )
+    with qp3:
+        if st.button(
+            "⚡ Plan my day at current battery",
+            key="qp_plan_day",
+            use_container_width=True,
+        ):
+            mode_label = "Low-Energy Mode" if battery < 40 else "Full-Capacity Mode"
+            run_coach_query(
+                f"Plan my day at my current Daily Mental Battery of {battery}% "
+                f"({mode_label}). Prioritize which habits and goal levels I should "
+                "tackle today."
+            )
 
     with st.form("ai_coach_chat_form", clear_on_submit=True):
         col_input, col_send, col_clear = st.columns([6, 1.5, 1.2])
@@ -535,34 +688,55 @@ def render_ai_coach_chat() -> None:
         st.rerun()
 
     if ask_submitted and user_question.strip():
-        question = user_question.strip()
-        prior_history = list(st.session_state["coach_messages"])
-        st.session_state["coach_messages"].append(
-            {"role": "user", "content": question}
-        )
+        run_coach_query(user_question)
 
-        # Read the latest SQLite snapshot as JSON immediately before calling Gemini.
-        habits_json = database.get_habits_as_json()
-        try:
-            with st.spinner(
-                f"Analyzing live habit database with {ai_coach.GEMINI_MODEL}..."
-            ):
-                reply = ai_coach.ask_habit_coach(
-                    user_question=question,
-                    habits_json=habits_json,
-                    chat_history=prior_history,
-                )
-        except Exception as exc:
-            reply = f"⚠️ Unable to reach Gemini AI Coach: `{exc}`"
 
-        st.session_state["coach_messages"].append(
-            {"role": "assistant", "content": reply}
+def render_daily_completion_progress(habits: list[dict[str, Any]]) -> None:
+    """Render a dynamic Daily Completion progress bar for habits completed today."""
+    today_prefix = datetime.now().strftime("%Y-%m-%d")
+    total_habits = len(habits)
+    completed_today = sum(
+        1
+        for habit in habits
+        if str(habit.get("last_completed") or "").startswith(today_prefix)
+    )
+    ratio = (completed_today / total_habits) if total_habits > 0 else 0.0
+    percent = int(round(ratio * 100))
+
+    st.progress(
+        ratio,
+        text=f"Daily Completion: {completed_today} / {total_habits} habits completed today ({percent}%)",
+    )
+
+
+def render_analytics_expander(habits: list[dict[str, Any]]) -> None:
+    """Render a bar chart of habit streaks inside a collapsible Analytics expander."""
+    with st.expander("📈 Analytics — Habit Streaks", expanded=False):
+        if not habits:
+            st.info("Add habits or load sample data to visualize habit streaks.")
+            return
+
+        chart_df = pd.DataFrame(
+            {
+                "Habit": [
+                    str(h.get("habit_name") or f"Habit {h.get('id')}")
+                    for h in habits
+                ],
+                "Streak": [int(h.get("streak_count") or 0) for h in habits],
+            }
+        ).set_index("Habit")
+
+        st.bar_chart(chart_df, y="Streak", color="#10B981", use_container_width=True)
+        top_habit = max(habits, key=lambda h: int(h.get("streak_count") or 0))
+        st.caption(
+            f"Top streak: **{top_habit.get('habit_name')}** "
+            f"({int(top_habit.get('streak_count') or 0)} days)"
         )
-        st.rerun()
 
 
 def render_habit_tracker_tab(habits: list[dict[str, Any]], battery: int) -> None:
-    """Render Tab 1: Habit creation, adaptive habit cards, and AI Habit Coach."""
+    """Render Tab 1: Daily progress, filters, habit cards, analytics, and AI Coach."""
+    render_daily_completion_progress(habits)
     render_create_habit_form()
 
     if not habits:
@@ -571,15 +745,38 @@ def render_habit_tracker_tab(habits: list[dict[str, Any]], battery: int) -> None
             "or ask the **AI Habit Coach** below to create one for you."
         )
     else:
-        # Display habit cards in a responsive two-column grid.
-        left_col, right_col = st.columns(2, gap="medium")
-        for idx, habit in enumerate(habits):
-            target_col = left_col if idx % 2 == 0 else right_col
-            with target_col:
-                render_habit_card(habit, battery)
+        selected_category = st.pills(
+            "Filter by Category",
+            options=["All", "Health", "Focus", "Learning"],
+            default="All",
+            selection_mode="single",
+        )
+        active_filter = selected_category or "All"
 
+        if active_filter == "All":
+            filtered_habits = habits
+        else:
+            filtered_habits = [
+                h
+                for h in habits
+                if str(h.get("category") or "").strip().lower() == active_filter.lower()
+            ]
+
+        if not filtered_habits:
+            st.info(
+                f"No habits currently in **{active_filter}**. Select **All** or add a new habit."
+            )
+        else:
+            # Display habit cards in a responsive two-column grid (stacks on mobile).
+            left_col, right_col = st.columns(2, gap="medium")
+            for idx, habit in enumerate(filtered_habits):
+                target_col = left_col if idx % 2 == 0 else right_col
+                with target_col:
+                    render_habit_card(habit, battery)
+
+    render_analytics_expander(habits)
     st.divider()
-    render_ai_coach_chat()
+    render_ai_coach_chat(battery)
 
 
 def render_admin_lock_screen() -> None:
@@ -720,7 +917,7 @@ def main() -> None:
         unsafe_allow_html=True,
     )
 
-    show_flash_notice()
+    flush_ui_feedback()
 
     habits = database.get_all_habits()
     battery = render_sidebar(habits)
