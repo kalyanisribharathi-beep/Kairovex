@@ -73,6 +73,25 @@ def inject_custom_css() -> None:
         .kv-header {
             padding: 0.25rem 0 1rem 0;
         }
+        .kv-brand-row {
+            display: flex;
+            align-items: center;
+            gap: 0.85rem;
+        }
+        .kv-sidebar-brand {
+            display: flex;
+            align-items: center;
+            gap: 0.65rem;
+            padding-bottom: 0.75rem;
+            margin-bottom: 0.5rem;
+            border-bottom: 1px solid #1E293B;
+        }
+        .kv-sidebar-brand-name {
+            font-size: 1.2rem;
+            font-weight: 800;
+            letter-spacing: -0.01em;
+            color: #F8FAFC;
+        }
         .kv-title {
             font-size: 2rem;
             font-weight: 800;
@@ -256,6 +275,23 @@ def inject_custom_css() -> None:
     )
 
 
+def get_logo_svg(size: int = 46) -> str:
+    """Return a sleek geometric SVG badge (lightning bolt + upward momentum arc)."""
+    return (
+        f'<svg width="{size}" height="{size}" viewBox="0 0 64 64" fill="none" '
+        'xmlns="http://www.w3.org/2000/svg" role="img" aria-label="KairoVex Logo">'
+        '<rect x="2" y="2" width="60" height="60" rx="16" fill="#0F172A" '
+        'stroke="#00D4AA" stroke-width="2.5" stroke-opacity="0.9"/>'
+        '<path d="M13 44 C15 24, 29 14, 49 14" stroke="#00D4AA" '
+        'stroke-width="3.2" stroke-linecap="round" fill="none"/>'
+        '<path d="M44 10.5 L51 14 L46.5 20.5" stroke="#00D4AA" '
+        'stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>'
+        '<polygon points="35,16 22,34 31,34 27,50 42,30 33,30" '
+        'fill="#00D4AA" stroke="#0F172A" stroke-width="2" stroke-linejoin="round"/>'
+        "</svg>"
+    )
+
+
 def queue_toast(message: str, icon: str = "⚡") -> None:
     """Queue a toast notification so it renders reliably after st.rerun()."""
     st.session_state["pending_toasts"].append((message, icon))
@@ -293,6 +329,15 @@ def render_sidebar(habits: list[dict[str, Any]]) -> int:
     Returns the current battery percentage (0-100).
     """
     with st.sidebar:
+        st.markdown(
+            f"""
+            <div class="kv-sidebar-brand">
+                {get_logo_svg(34)}
+                <span class="kv-sidebar-brand-name">KairoVex</span>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
         st.markdown("## ⚡ Mental Battery")
         battery = st.slider(
             "Daily Mental Battery (0-100%)",
@@ -906,11 +951,16 @@ def main() -> None:
     inject_custom_css()
 
     st.markdown(
-        """
+        f"""
         <div class="kv-header">
-            <h1 class="kv-title">KairoVex</h1>
-            <div class="kv-subtitle">
-                Adaptive Habit Tracker • Mental-Battery Aware • Gemini Streak-Rescue
+            <div class="kv-brand-row">
+                {get_logo_svg(50)}
+                <div>
+                    <h1 class="kv-title">KairoVex</h1>
+                    <div class="kv-subtitle">
+                        Adaptive Habit Tracker • Mental-Battery Aware • Gemini Streak-Rescue
+                    </div>
+                </div>
             </div>
         </div>
         """,
